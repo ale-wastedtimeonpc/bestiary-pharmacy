@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# nome_o_alias — "is this name a collection, or an alias?"  For a Qdrant server: says what each name you pass really is.
+#
+# From the Wasted Time on PC bestiary, species n° 2 (https://wastedtimeonpc.com/specie-02): on 4 September 2026 two names of a
+# vector database became ALIASES of the real collections. To whoever READS, an alias is the collection (GET /collections/NAME
+# answers); to whoever LISTS, it is not (GET /collections returns only the real names); to whoever CREATES, it is an obstacle
+# ("Alias with the same name already exists"). Three programs did three different things with the same name, and none had ever known.
+#
+# Usage:   nome_o_alias <qdrant-url> <name> [<name> ...]
+# Example: nome_o_alias http://localhost:6333 documents archive
+# Notes:   if the server wants a key, put it in the environment variable QDRANT_API_KEY (never on the command line; it is never printed).
+#          For each name prints COLLECTION, ALIAS (and the collection behind it) or MISSING.
+#          An ALIAS is not an error by itself: it is the signal that the code which lists or creates collections by that name must be
+#          looked at, because it will not find it in the list and will fail to create it.
+# Read-only: only GET requests. Exit code 0 = every name is a real collection, 1 = at least one name is an alias,
+# 2 = cannot say (server unreachable or answering something else, or a name is neither a collection nor an alias).
+import json, os, sys, urllib.error, urllib.request
+
+def uso():
+    print(open(__file__, encoding="utf-8").read().split("\nimport ")[0].replace("#!/usr/bin/env python3\n", "")); return 2
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kw): return None
+NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+
+def prendi(base, percorso):
+    rich = urllib.request.Request(base.rstrip("/") + percorso)
+    if os.environ.get("QDRANT_API_KEY"): rich.add_header("api-key", os.environ["QDRANT_API_KEY"])
+    with NO_REDIRECT.open(rich, timeout=15) as r:      # a redirect would carry the key to another address: it is not followed
+        return json.loads(r.read().decode("utf-8"))["result"]
+
+def main(a):
+    if len(a) < 2 or a[0] in ("-h", "--help"): return uso()
+    base, nomi = a[0], a[1:]
+    if not base.startswith(("http://", "https://")):
+        print("the first argument must be a URL starting with http:// or https://"); return 2
+    try:
+        reali = {c["name"] for c in prendi(base, "/collections")["collections"]}
+        alias = {x["alias_name"]: x["collection_name"] for x in prendi(base, "/aliases")["aliases"]}
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as e:
+        print("cannot read the server (%s): nothing to judge (exit code 2)" % str(getattr(e, "reason", e))[:80]); return 2
+    n_alias = n_mancanti = 0
+    for nome in nomi:
+        if nome in reali: print("COLLECTION  %s" % nome)
+        elif nome in alias: n_alias += 1; print("ALIAS       %s  ->  %s" % (nome, alias[nome]))
+        else: n_mancanti += 1; print("MISSING     %s  (neither a collection nor an alias)" % nome)
+    print("names: %d, aliases: %d, missing: %d; server collections: %d, server aliases: %d" % (len(nomi), n_alias, n_mancanti, len(reali), len(alias)))
+    if n_alias: return 1
+    if n_mancanti: print("a missing name cannot be judged (exit code 2)"); return 2
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

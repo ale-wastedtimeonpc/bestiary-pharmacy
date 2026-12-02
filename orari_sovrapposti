@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# orari_sovrapposti — "do two jobs run on top of each other?"  Compares the next start and the real duration of your timers.
+#
+# From the Wasted Time on PC bestiary (https://wastedtimeonpc.com/bestiario): on 20 November 2026 a one-hour stress test, which
+# needs the machine to itself, was moved by hand to a time when the nightly backup upload was still running. The house scheduler
+# had said "keep it away from the dumps", but the move never went through it. A job that wants the machine alone, put over another
+# job, does not fail with an error: it just measures the wrong thing, or never starts.
+#
+# Usage:   orari_sovrapposti --systemd [--hours H] [--min-overlap M] [--exclusive REGEX] [--known FILE]
+#          orari_sovrapposti --table FILE [same options]       (no systemd needed: one job per line, "name start_epoch duration_seconds")
+#          defaults: the next 24 hours, 2 minutes of overlap to count
+#          --exclusive  jobs whose name matches REGEX need the machine alone: ANY overlap with them counts, and --known cannot excuse it
+#          --known      a file of overlaps you already accepted, one per line, "name-a + name-b" (names sorted alphabetically)
+# Example: orari_sovrapposti --systemd --hours 12 --exclusive 'stress|benchmark' --known /var/lib/myapp/known_overlaps.txt
+# Notes:   with systemd, the duration of a job is the duration of ITS LAST RUN (a unit that never ran is listed as unknown and left out).
+#          Only the next start of each timer is considered, inside the window.
+# Read-only. Exit code 0 = at least two jobs compared and no overlap (or only accepted ones), 1 = at least one overlap, 2 = cannot check
+# (no systemd, or fewer than two jobs with a known start and duration in the window).
+import json, re, subprocess, sys, time
+
+def uso():
+    print(open(__file__, encoding="utf-8").read().split("\nimport ")[0].replace("#!/usr/bin/env python3\n", "")); return 2
+
+def da_tabella(path):
+    voci = []
+    for r in open(path, encoding="utf-8"):
+        c = r.split()
+        if len(c) == 3 and not r.lstrip().startswith("#"):
+            voci.append((c[0], float(c[1]), float(c[2])))
+    return voci, []
+
+def da_systemd(ore):
+    ora = time.time()
+    def sc(*args):
+        return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=30).stdout
+    timers = json.loads(sc("list-timers", "--all", "--output=json", "--no-pager") or "[]")
+    voci, ignoti = [], []
+    for t in timers:
+        if not t.get("next") or not t.get("activates"): continue
+        inizio = t["next"] / 1e6
+        if inizio < ora or inizio > ora + ore * 3600: continue
+        p = dict(x.split("=", 1) for x in sc("show", t["activates"], "-p", "ExecMainStartTimestamp", "-p", "ExecMainExitTimestamp",
+                                           "--timestamp=unix").splitlines() if "=" in x)
+        try:
+            durata = float(p["ExecMainExitTimestamp"].lstrip("@")) - float(p["ExecMainStartTimestamp"].lstrip("@"))
+        except (KeyError, ValueError):
+            ignoti.append(t["activates"]); continue
+        voci.append((t["activates"].replace(".service", ""), inizio, max(durata, 0.0)))
+    return voci, ignoti
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"): return uso()
+    ore, minimo, esclusivi, noti_f, tabella, sistema = 24.0, 2.0, None, None, None, False
+    i = 0
+    try:
+        while i < len(a):
+            if a[i] == "--hours": ore = float(a[i + 1]); i += 2
+            elif a[i] == "--min-overlap": minimo = float(a[i + 1]); i += 2
+            elif a[i] == "--exclusive": esclusivi = re.compile(a[i + 1]); i += 2
+            elif a[i] == "--known": noti_f = a[i + 1]; i += 2
+            elif a[i] == "--table": tabella = a[i + 1]; i += 2
+            elif a[i] == "--systemd": sistema = True; i += 1
+            else: print("unknown option: %s" % a[i]); return 2
+    except (IndexError, ValueError, re.error):
+        print("bad value for %s" % a[i]); return 2
+    if not tabella and not sistema: return uso()
+    noti = set()
+    if noti_f:
+        try:
+            noti = {r.strip() for r in open(noti_f, encoding="utf-8") if r.strip() and not r.startswith("#")}
+        except OSError as e:
+            print("cannot read %s: %s" % (noti_f, e.strerror)); return 2
+    try:
+        voci, ignoti = da_tabella(tabella) if tabella else da_systemd(ore)
+    except Exception as e:
+        print("cannot read the schedule (%s): nothing to judge (exit code 2)" % str(e)[:80]); return 2
+    voci.sort(key=lambda v: v[1])
+    righe, accettate = [], 0
+    for x in range(len(voci)):
+        for y in range(x + 1, len(voci)):
+            (na, sa, da_), (nb, sb, db) = voci[x], voci[y]
+            sovr = (min(sa + da_, sb + db) - max(sa, sb)) / 60.0
+            esclusiva = bool(esclusivi and (esclusivi.search(na) or esclusivi.search(nb)))
+            if sovr <= 0 or (sovr <= minimo and not esclusiva): continue
+            coppia = " + ".join(sorted((na, nb)))
+            if coppia in noti and not esclusiva: accettate += 1; continue
+            righe.append("%sOVERLAP %s: %.1f min together (%s)" % ("EXCLUSIVE " if esclusiva else "", coppia, sovr,
+                         time.strftime("%a %H:%M", time.localtime(max(sa, sb)))))
+    for r in righe: print(r)
+    if ignoti: print("duration unknown (never ran), left out: " + ", ".join(ignoti))
+    print("jobs compared: %d%s, overlaps: %d, already accepted: %d" % (len(voci), "" if tabella else " (next %g hours)" % ore, len(righe), accettate))
+    if righe: return 1
+    if len(voci) < 2:
+        print("fewer than two jobs with a known start and duration: nothing to compare (exit code 2)"); return 2
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

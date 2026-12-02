@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# banco_controesempi — "same word, different meaning": a bench of counter-examples for any filter that decides on a word.
+#
+# From the Wasted Time on PC bestiary, species n° 1 (https://wastedtimeonpc.com/specie-01): words that name different magnitudes.
+# A filter that looks for a word will also catch the same letters in another sense (a harmless text rejected because one word
+# CONTAINS the forbidden one), and will miss the cases you thought it covered. This runs a list of phrases through YOUR filter:
+# the ones that must trigger it, and, for the same words, the ones that must NOT.
+#
+# Usage:   banco_controesempi <cases-file> [--base FILE | --print-base] [--all] -- <filter command ...>
+# The cases file has one phrase per line:  "+ phrase" must trigger the filter,  "- phrase" must NOT;  "#" starts a comment.
+# Your filter gets the phrase on its standard input and answers with its exit code: 0 = it triggers (rejects, flags), 1 = it does not.
+# Any other exit code means the filter itself is broken: that is not a verdict (exit 2).
+#   --print-base       prints today's wrong cases as JSON on the standard output (the baseline): you save it where you like, with > FILE.
+#                      The summary goes to the standard error. This script never writes a file.
+#   --base FILE        compares with a baseline: known wrong cases (matched by the phrase itself, not by its position in the file)
+#                      do not count, only NEW ones. Without it, every wrong case counts.
+#   --all              prints every wrong case, not just the new ones
+# Example: banco_controesempi cases.txt --print-base -- grep -qiE 'secret|password' > known.json
+#          banco_controesempi cases.txt --base known.json -- grep -qiE 'secret|password'
+# Read-only. Exit code 0 = no wrong case (or none new), 1 = a case went wrong (new, with --base), 2 = cannot judge
+# (no cases, the filter does not run or is broken, the baseline is missing, or a baseline was just printed).
+import json, subprocess, sys
+
+def uso():
+    print(open(__file__, encoding="utf-8").read().split("\nimport ")[0].replace("#!/usr/bin/env python3\n", "")); return 2
+
+def main(a):
+    if not a or a[0] in ("-h", "--help") or "--" not in a: return uso()
+    k = a.index("--"); opz, filtro = a[:k], a[k + 1:]
+    if len(opz) < 1 or not filtro: return uso()
+    casi_f, base_f, stampa_base, tutto, i = opz[0], None, False, False, 1
+    try:
+        while i < len(opz):
+            if opz[i] == "--base": base_f = opz[i + 1]; i += 2
+            elif opz[i] == "--print-base": stampa_base = True; i += 1
+            elif opz[i] == "--all": tutto = True; i += 1
+            else: print("unknown option: %s" % opz[i]); return 2
+    except IndexError:
+        print("bad value for %s" % opz[i]); return 2
+    try:
+        righe = [r.rstrip("\n") for r in open(casi_f, encoding="utf-8")]
+    except OSError as e:
+        print("cannot read %s: %s" % (casi_f, e.strerror)); return 2
+    casi, n = [], {"must": 0, "mustnot": 0}
+    for r in righe:
+        if r[:2] in ("+ ", "- "):
+            tipo = "must" if r[0] == "+" else "mustnot"
+            n[tipo] += 1; casi.append((r[:2] + r[2:].strip(), tipo == "must", r[2:].strip()))   # the key is the line itself: "+ phrase" / "- phrase"
+    if not casi:
+        print("no cases in %s (lines must start with '+ ' or '- '): nothing to judge (exit code 2)" % casi_f); return 2
+    rossi = {}
+    for id_, deve, frase in casi:
+        try:
+            rc = subprocess.run(filtro, input=frase + "\n", capture_output=True, text=True, timeout=30).returncode
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print("the filter does not run (%s): nothing to judge (exit code 2)" % str(e)[:80]); return 2
+        if rc not in (0, 1):
+            print("the filter answered with exit code %d on %s (only 0 and 1 mean something): it is broken, nothing to judge (exit code 2)" % (rc, '"%s"' % id_)); return 2
+        if (rc == 0) != deve:
+            rossi[id_] = (("must trigger and does not" if deve else "must NOT trigger and does"), frase)
+    riepilogo = "%d cases (%d must, %d must-not): %d wrong" % (len(casi), n["must"], n["mustnot"], len(rossi))
+    if stampa_base:
+        json.dump({"wrong": sorted(rossi)}, sys.stdout, indent=1, ensure_ascii=False); print()
+        print(riepilogo, file=sys.stderr)
+        print("baseline printed: save it with > FILE; nothing compared yet (exit code 2)", file=sys.stderr); return 2
+    print(riepilogo)
+    noti = set()
+    if base_f:
+        try:
+            noti = set(json.load(open(base_f, encoding="utf-8"))["wrong"])
+        except (OSError, ValueError, KeyError):
+            print("cannot read the baseline %s: without it, nothing can be called new (exit code 2)" % base_f); return 2
+    nuovi = {k_: v for k_, v in rossi.items() if k_ not in noti}
+    guariti = sorted(noti - set(rossi))
+    for k_, (come, frase) in sorted((rossi if tutto else nuovi).items()):
+        print("%s WRONG  %s: %s" % ("NEW  " if k_ not in noti else "KNOWN", come, frase[:70]))
+    if base_f: print("known wrong: %d, new: %d, healed since the baseline: %d" % (len(noti & set(rossi)), len(nuovi), len(guariti)))
+    return 1 if nuovi else 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# diario_accorciato — "did someone shorten the system journal by hand?"  Compares the journal with a baseline you recorded.
+#
+# From the Wasted Time on PC bestiary (https://wastedtimeonpc.com/bestiario): an emergency script meant to "make room" would have
+# shortened the server's journal and deleted the old logs: the very evidence, on a disk that was not even the full one. The journal also shrinks BY ITSELF
+# when it reaches its size limit (SystemMaxUse): that is normal rotation, but it is still evidence lost, so it is said (exit 0, with a note).
+#
+# Usage:   diario_accorciato <baseline-file> [--cap SIZE] [--conf FILE]       compares with a baseline
+#          diario_accorciato --record > <baseline-file>                        prints the baseline: you save it where you like
+#          --record  prints the baseline (oldest entry, space used, time) as JSON on the standard output. This script never writes a file.
+#          --cap     the journal size limit, e.g. 3G (default: the last SystemMaxUse= in journald.conf and its .d folder)
+#          --conf    read the limit from this journald config file only, instead of the system ones
+# Example: diario_accorciato --record > /var/lib/myapp/journal.base      (once, now)
+#          diario_accorciato /var/lib/myapp/journal.base                 (every night)
+# Exit code 1 = the oldest entry moved forward while the journal is far from its limit (below 90 %), or the space used fell by more than 20 %;
+#           0 = nothing lost, or lost only by normal rotation at the limit;
+#           2 = cannot say: no baseline yet (the first run records nothing: use --record > FILE), journal unreadable,
+#               or the oldest entry moved and the limit is unknown so rotation cannot be ruled in or out.
+import glob, json, re, subprocess, sys, time
+
+UNITA = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+
+def uso():
+    print(open(__file__, encoding="utf-8").read().split("\nimport ")[0].replace("#!/usr/bin/env python3\n", "")); return 2
+
+def byte(s):
+    m = re.match(r"\s*([\d.]+)\s*([KMGT])?", s or "")
+    return int(float(m.group(1)) * UNITA.get(m.group(2) or "", 1)) if m else None
+
+def tetto_da_conf(conf=None):
+    val = None   # the last one wins: journald.conf first, then the drop-ins in order (as systemd does)
+    for f in [conf] if conf else ["/etc/systemd/journald.conf"] + sorted(glob.glob("/etc/systemd/journald.conf.d/*.conf")):
+        try:
+            for r in open(f, encoding="utf-8", errors="replace"):
+                if r.strip().startswith("SystemMaxUse="): val = byte(r.split("=", 1)[1])
+        except OSError:
+            pass
+    return val
+
+def leggi():
+    boots = json.loads(subprocess.run(["journalctl", "--list-boots", "-o", "json", "--no-pager"], capture_output=True, text=True, timeout=60).stdout)
+    vecchia = min(int(b["first_entry"]) for b in boots) // 1000000
+    out = subprocess.run(["journalctl", "--disk-usage"], capture_output=True, text=True, timeout=60).stdout
+    return vecchia, byte(re.search(r"take up ([\d.]+[KMGT]?)", out).group(1))
+
+def main(a):
+    if not a or a[0] in ("-h", "--help"): return uso()
+    base_f, registra, tetto, conf = None, False, None, None
+    i = 0
+    try:
+        while i < len(a):
+            cur = a[i]
+            if a[i] == "--record": registra = True; i += 1
+            elif a[i] == "--cap":
+                tetto = byte(a[i + 1]); i += 2
+                if tetto is None: raise ValueError
+            elif a[i] == "--conf": conf = a[i + 1]; i += 2
+            elif not a[i].startswith("--") and base_f is None: base_f = a[i]; i += 1
+            else: print("unknown option: %s" % a[i]); return 2
+    except (IndexError, ValueError):
+        print("bad value for %s" % cur); return 2
+    if registra and base_f: print("--record prints the baseline, it does not write %s: use  --record > %s  (exit code 2)" % (base_f, base_f)); return 2
+    if not registra and not base_f: return uso()
+    try:
+        vecchia, uso_ = leggi()
+    except Exception as e:
+        print("cannot read the journal (%s): nothing to judge (exit code 2)" % str(e)[:80]); return 2
+    quando = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+    riga = "oldest entry %s, %.2f GB used" % (quando(vecchia), uso_ / 1024 ** 3)
+    if registra:
+        json.dump({"vecchia": vecchia, "uso": uso_, "quando": int(time.time())}, sys.stdout); print()
+        print(riga, file=sys.stderr)
+        print("baseline printed: save it with > FILE; nothing compared yet (exit code 2)", file=sys.stderr); return 2
+    print(riga)
+    try:
+        prima = json.load(open(base_f, encoding="utf-8"))
+        prima["vecchia"], prima["uso"], prima["quando"]
+    except (OSError, ValueError, KeyError):
+        print("no usable baseline in %s: record one with --record > FILE (exit code 2)" % base_f); return 2
+    if tetto is None: tetto = tetto_da_conf(conf)
+    if uso_ < prima["uso"] * 0.8:
+        print("SHORTENED: space used fell from %.2f to %.2f GB since %s" % (prima["uso"] / 1024 ** 3, uso_ / 1024 ** 3, quando(prima["quando"]))); return 1
+    if vecchia > prima["vecchia"]:
+        if tetto is None:
+            print("the oldest entry moved forward (from %s) and the journal limit is unknown: cannot tell rotation from a manual cut (exit code 2); use --cap" % quando(prima["vecchia"])); return 2
+        if uso_ >= 0.9 * tetto:
+            print("the oldest entry moved forward, but the journal is at its limit (%.1f GB): normal rotation, evidence lost all the same" % (tetto / 1024 ** 3)); return 0
+        print("SHORTENED: the oldest entry moved from %s to %s while the journal is far from its limit (%.2f of %.1f GB)" % (
+            quando(prima["vecchia"]), quando(vecchia), uso_ / 1024 ** 3, tetto / 1024 ** 3)); return 1
+    print("the journal has lost nothing since %s" % quando(prima["quando"])); return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
